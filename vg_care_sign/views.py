@@ -114,6 +114,7 @@ class ChallengeView(APIView):
                 "challenge_id": str(challenge_id),
                 "nonce": nonce,
                 "content_sha256": digest,
+                "acr_values": plugin_settings.VG_SIGN_REQUIRED_ACR,
                 "expires_at": now() + timedelta(seconds=CHALLENGE_TTL),
             }
         )
@@ -145,6 +146,9 @@ def _verified_claims(user, id_token: str, nonce: str, issued_at: float) -> dict:
         or claims["iss"].rstrip("/") != identity.issuer.rstrip("/")
     ):
         raise PermissionDenied("The re-authenticated identity is not this user")
+    required_acr = plugin_settings.VG_SIGN_REQUIRED_ACR
+    if required_acr and claims.get("acr") != required_acr:
+        raise PermissionDenied("Sign with your authenticator code")
     auth_time = claims.get("auth_time")
     if not isinstance(auth_time, int | float) or isinstance(auth_time, bool):
         raise PermissionDenied("The IdP did not report when you authenticated")

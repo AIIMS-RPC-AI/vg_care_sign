@@ -124,8 +124,8 @@ class SignTests(CareAPITestBase):
             "auth_time": now,
             "nonce": nonce,
             "jti": uuid.uuid4().hex,
-            "acr": "1",
-            "amr": ["pwd"],
+            "acr": "signing",
+            "amr": ["otp"],
             **over,
         }
         return jwt.encode(claims, KEY, algorithm="RS256", headers={"kid": "k1"})
@@ -156,7 +156,7 @@ class SignTests(CareAPITestBase):
         self.assertEqual(row.role, "author")
         self.assertEqual(row.content_sha256, ch["content_sha256"])
         self.assertEqual(row.idp_sub, "sub-author")
-        self.assertEqual(row.amr, ["pwd"])
+        self.assertEqual(row.amr, ["otp"])
         listed = self.client.get(
             "/api/vg_care_sign/attestations/",
             {
@@ -232,6 +232,22 @@ class SignTests(CareAPITestBase):
         self.assertEqual(self.challenge(self.author).status_code, 400)
         self.assertEqual(self.sign(self.author, ch).status_code, 400)
         self.assertFalse(Attestation.objects.exists())
+
+    def test_password_only_login_cannot_sign(self):
+        ch = self.challenge(self.author).json()
+        self.assertEqual(ch["acr_values"], "signing")
+        self.assertEqual(self.sign(self.author, ch, acr="1").status_code, 403)
+
+    @override_settings(
+        PLUGIN_CONFIGS={
+            **CONFIG,
+            "vg_care_sign": {"VG_SIGN_POLICY": POLICY, "VG_SIGN_REQUIRED_ACR": ""},
+        }
+    )
+    def test_required_acr_can_be_switched_off(self):
+        ch = self.challenge(self.author).json()
+        self.assertEqual(ch["acr_values"], "")
+        self.assertEqual(self.sign(self.author, ch, acr="1").status_code, 201)
 
     def test_missing_auth_time(self):
         ch = self.challenge(self.author).json()

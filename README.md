@@ -11,12 +11,15 @@ SSO cannot sign.
 ## Flow
 
 1. `POST challenge/` `{resource_type, resource_id, role}` checks access, hashes the record and
-   returns `{challenge_id, nonce, content_sha256, expires_at}`. The nonce lives 5 minutes in
+   returns `{challenge_id, nonce, content_sha256, acr_values, expires_at}`. The nonce lives 5 minutes in
    the cache, is single-use and is bound to user + record + hash + role.
-2. The browser opens the IdP authorize URL with `prompt=login`, `max_age=0` and
-   `nonce=<nonce>`, exchanges the code (PKCE, public client) and posts the `id_token`.
+2. The browser opens the IdP authorize URL with `acr_values=<acr_values>` and `nonce=<nonce>`,
+   exchanges the code (PKCE, public client) and posts the `id_token`. Keycloak maps `signing`
+   to a level that asks for the authenticator-app code every time and reuses the sign-in
+   password (`ohc_plans/dev/seed_vg_sso_care.sh`, flow `care-stepup`). With
+   `VG_SIGN_REQUIRED_ACR` empty, the pop-up forces a fresh login (`prompt=login`, `max_age=0`).
 3. `POST sign/` `{challenge_id, id_token, comment?}` verifies the token (signature, issuer,
-   audience, nonce via `vg_care_sso`), requires `auth_time` within `VG_SIGN_MAX_AUTH_AGE`
+   audience, nonce via `vg_care_sso`), requires `acr` = `VG_SIGN_REQUIRED_ACR` and `auth_time` within `VG_SIGN_MAX_AUTH_AGE`
    seconds and `sub` = the user's linked SSO identity, re-hashes the record under a row lock
    (409 if it changed), and stores an `Attestation`.
 
@@ -54,6 +57,7 @@ bypass it, as for any model signal.
 | Setting | Default | Purpose |
 | --- | --- | --- |
 | `VG_SIGN_MAX_AUTH_AGE` | `120` | max seconds since the IdP login (`auth_time`) |
+| `VG_SIGN_REQUIRED_ACR` | `"signing"` | `acr` the step-up id_token must carry; `""` requires none |
 | `VG_SIGN_POLICY` | MLC `cosign: false`, `report:discharge_summary` `cosign: true` | which records can be signed, and whether co-signing is expected |
 
 For files, `attestations` reuses the stored hash while the object's ETag and size are unchanged (a HEAD request); challenge and sign always read and hash the whole file, and sign does so before taking the row lock.
