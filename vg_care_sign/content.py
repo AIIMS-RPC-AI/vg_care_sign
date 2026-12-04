@@ -4,6 +4,7 @@ import hashlib
 import json
 from dataclasses import dataclass
 from typing import Any
+from uuid import uuid4
 
 import boto3
 from botocore.exceptions import ClientError
@@ -200,6 +201,40 @@ def storage_fingerprint(target: Target) -> str | None:
     except ClientError as e:
         raise StorageUnavailable from e
     return f"{head['ETag']}:{head['ContentLength']}"
+
+
+SIGNED_PREFIX = "vgsigned-"
+
+
+def seal_file(target: Target) -> str:
+    """Copy a file about to get its author signature to a fresh server-only key, point the
+    record at it and return the copy's SHA-256 (review finding 5).
+
+    Core issues the one upload URL for the original key, and it stays valid for an hour, so
+    whoever holds it can still replace those bytes. No upload URL ever names the new key, so
+    what was signed is what every later read serves. Call under the record's row lock. Files
+    already sealed (a co-signature) are hashed as they are. ponytail: if the transaction rolls
+    back, the copy is left as an orphan object in the bucket.
+    """
+    obj = target.obj
+    if not obj.internal_name.startswith(SIGNED_PREFIX):
+        config, bucket = get_client_config(obj.files_manager.bucket_type)
+        new_name = f"{SIGNED_PREFIX}{uuid4().hex}{obj.get_extension()}"
+        try:
+            boto3.client("s3", **config).copy_object(
+                Bucket=bucket,
+                CopySource={
+                    "Bucket": bucket,
+                    "Key": f"{obj.file_type}/{obj.internal_name}",
+                },
+                Key=f"{obj.file_type}/{new_name}",
+            )
+        except ClientError as e:
+            raise StorageUnavailable from e
+        # QuerySet.update: the record is not locked yet, and no other field may change.
+        type(obj).objects.filter(pk=obj.pk).update(internal_name=new_name)
+        obj.internal_name = new_name
+    return content_sha256(target)
 
 
 def content_sha256(target: Target, fingerprint: str | None = None, cached=False) -> str:

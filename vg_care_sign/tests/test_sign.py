@@ -87,7 +87,8 @@ class SignTests(CareAPITestBase):
 
     @contextlib.contextmanager
     def storage(self, content):
-        """Stored file = `content`; the fingerprint changes whenever the bytes do."""
+        """Stored file = `content`; the fingerprint changes whenever the bytes do. S3 copies
+        (sealing a signed file) are recorded in `self.s3` and keep the bytes."""
         read = mock.patch(
             "care.emr.utils.file_manager.S3FilesManager.file_contents",
             return_value=("application/pdf", content),
@@ -96,19 +97,35 @@ class SignTests(CareAPITestBase):
             "vg_care_sign.views.storage_fingerprint",
             return_value=f"etag-{hash(content)}:{len(content)}",
         )
-        with read as mocked, head:
+        s3 = mock.patch("vg_care_sign.content.boto3.client")
+        with read as mocked, head, s3 as client:
             self.file_reads = mocked
+            self.s3 = client.return_value
             yield
 
-    def challenge(self, user, resource="qr", role="author", kind=None):
+    def shown_sha256(self, user, obj, kind):
+        """The content hash the signatures panel returns with the preview (a placeholder
+        when the user cannot list the record's signatures)."""
+        self.client.force_authenticate(user)
+        res = self.client.get(
+            "/api/vg_care_sign/attestations/",
+            {"resource_type": kind, "resource_id": str(obj.external_id)},
+        )
+        return res.json()["content_sha256"] if res.status_code == 200 else "0" * 64  # noqa: PLR2004
+
+    def challenge(self, user, resource="qr", role="author", kind=None, expected=None):
         obj = {"qr": self.qr}.get(resource, resource)
+        kind = kind or "questionnaire_response"
+        if expected is None:
+            expected = self.shown_sha256(user, obj, kind)
         self.client.force_authenticate(user)
         return self.client.post(
             "/api/vg_care_sign/challenge/",
             {
-                "resource_type": kind or "questionnaire_response",
+                "resource_type": kind,
                 "resource_id": str(obj.external_id),
                 "role": role,
+                "expected_sha256": expected,
             },
             format="json",
         )
@@ -578,6 +595,57 @@ class SignTests(CareAPITestBase):
                 {"resource_type": "report_upload", "resource_id": report.external_id},
             ).json()
         self.assertFalse(listed["results"][0]["valid"])
+
+    def report(self):
+        return baker.make(
+            ReportUpload,
+            template=baker.make(Template),
+            report_type="discharge_summary",
+            associating_id=str(self.encounter.external_id),
+            upload_completed=True,
+            is_archived=False,
+            created_by=self.author,
+            internal_name="summary.pdf",  # core renames it to <uuid><time>.pdf
+        )
+
+    def test_signed_file_is_sealed_under_a_server_only_key(self):
+        # Review finding 5: an upload URL for the original key cannot reach the signed bytes.
+        report = self.report()
+        original = report.internal_name
+        with self.storage(b"summary"):
+            ch = self.challenge(self.author, report, kind="report_upload").json()
+            self.assertEqual(self.sign(self.author, ch).status_code, 201)
+        report.refresh_from_db()
+        self.assertTrue(report.internal_name.startswith("vgsigned-"))
+        self.assertTrue(report.internal_name.endswith(".pdf"))
+        copy = self.s3.copy_object.call_args.kwargs
+        self.assertTrue(copy["CopySource"]["Key"].endswith(f"/{original}"))
+        self.assertTrue(copy["Key"].endswith(f"/{report.internal_name}"))
+
+    def test_bytes_replaced_before_the_seal_are_not_signed(self):
+        report = self.report()
+        original = report.internal_name
+        with self.storage(b"summary"):
+            ch = self.challenge(self.author, report, kind="report_upload").json()
+            self.file_reads.side_effect = [
+                ("application/pdf", b"summary"),  # read before the lock
+                ("application/pdf", b"replaced"),  # the sealed copy
+            ]
+            self.assertEqual(self.sign(self.author, ch).status_code, 409)
+        report.refresh_from_db()
+        self.assertEqual(report.internal_name, original)
+        self.assertFalse(Attestation.objects.exists())
+
+    def test_challenge_refuses_a_version_other_than_the_one_shown(self):
+        # Review finding 9: the clinician signs only what the panel showed with the preview.
+        report = self.report()
+        with self.storage(b"previewed"):
+            shown = self.shown_sha256(self.author, report, "report_upload")
+        with self.storage(b"replaced"):
+            res = self.challenge(
+                self.author, report, kind="report_upload", expected=shown
+            )
+        self.assertEqual(res.status_code, 409, res.content)
 
     def test_listing_signatures_does_not_redownload_an_unchanged_file(self):
         report = baker.make(

@@ -45,6 +45,7 @@ from vg_care_sign.content import (
     content_sha256,
     load_target,
     may,
+    seal_file,
     signer_display,
     storage_fingerprint,
 )
@@ -133,6 +134,9 @@ class ChallengeRequest(BaseModel):
     resource_type: ResourceType
     resource_id: UUID
     role: Literal["author", "cosigner"]
+    # The content hash the signatures panel returned with the preview the clinician read
+    # (review finding 9): a record that changed since then is not offered for signing.
+    expected_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
 class ChallengeView(APIView):
@@ -141,6 +145,10 @@ class ChallengeView(APIView):
         target = load_target(body.resource_type, body.resource_id, signing=True)
         check_access(request.user, target, body.role)
         digest = content_sha256(target, storage_fingerprint(target))
+        if digest != body.expected_sha256:
+            raise Conflict(
+                "The record changed since you opened it; reopen it and review it again"
+            )
         logger.info(
             "sign challenge user=%s %s=%s role=%s",
             request.user.external_id,
@@ -232,6 +240,8 @@ class SignView(APIView):
                 ):
                     raise Conflict("The record changed while signing; try again")
                 self._check_sequence(request.user, target, role, digest)
+                if fingerprint is not None and seal_file(target) != digest:
+                    raise Conflict("The record changed while signing; try again")
                 attestation = Attestation.objects.create(
                     facility=target.encounter.facility,
                     resource_type=target.resource_type,
@@ -343,6 +353,8 @@ class AttestationListView(APIView):
                 and may(request.user, target, Attestation.COSIGNER),
                 "author_is_me": author_is_me,
                 "can_addendum": _may(check_addendum, request.user, target),
+                # The version shown now; a sign challenge must name it (expected_sha256).
+                "content_sha256": digest,
                 "results": [
                     attestation_data(
                         a,
