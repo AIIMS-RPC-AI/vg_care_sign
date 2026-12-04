@@ -35,13 +35,22 @@ for a discharge summary).
 | POST | `sign/` | finish it; 201 with the attestation |
 | GET | `attestations/?resource_type=&resource_id=` | signatures, `locked`, `cosign_expected`, `can_sign`, `can_cosign`, `can_addendum`, `author_is_me` (for the caller) and per signature `valid` (hash still matches). Readable by anyone who can read the record |
 | GET | `pending-cosign/?facility=&limit=&offset=` | author-signed records with no co-signature in the user's departments (the encounter's `facility_organization_cache`); `{count, results}` |
-| GET/POST | `addenda/` | list / add an addendum to a locked record |
+| POST | `addenda/challenge/` `{resource_type, resource_id, text}` | start a signed addendum to a locked record; the text and the record's hash are bound to the challenge. Allowed with clinical write permission in the encounter's department, also after discharge |
+| GET / POST | `addenda/` | list addenda (`signed` is false for ones from before signing was required) / finish one with `{challenge_id, id_token}`; a plain `{text}` post is refused |
+| POST | `void/challenge/` `{attestation, reason}` | start voiding a signature made in error: its signer, or anyone who may co-sign in the department; reason required |
+| POST | `void/` `{challenge_id, id_token}` | finish it: the signature becomes `superseded` with `voided_by`, `voided_at`, `void_reason`. Voiding the author's signature also voids the co-signature and unlocks the record |
+
+Every challenge carries a `purpose` (`sign`, `addendum`, `void`) and is redeemed only by its own
+endpoint, once, by the user it was issued to, with a fresh step-up login (`acr`).
 
 Access: the user must read the record and write the encounter; for `cosigner` also hold
 `can_cosign_clinical_record` (roles Doctor, Admin, Facility Admin) in a department of the
 encounter. The author cannot co-sign. As author the user must also be the record's creator (`created_by`), unless the policy entry sets `author_must_be_creator: false`. Files and reports use the encounter report permission
 for "write" because it also works on completed encounters. Questionnaire responses use
 `can_update_encounter_clinical_data`, which refuses closed encounters.
+
+The plug also registers the `death_summary` report type (an encounter report, like core's
+discharge summary). A facility needs a death summary template before one can be generated.
 
 ## Locking
 
@@ -58,7 +67,7 @@ bypass it, as for any model signal.
 | --- | --- | --- |
 | `VG_SIGN_MAX_AUTH_AGE` | `120` | max seconds since the IdP login (`auth_time`) |
 | `VG_SIGN_REQUIRED_ACR` | `"signing"` | `acr` the step-up id_token must carry; `""` requires none |
-| `VG_SIGN_POLICY` | MLC `cosign: false`, `report:discharge_summary` `cosign: true` | which records can be signed, and whether co-signing is expected |
+| `VG_SIGN_POLICY` | MLC `cosign: false`, `report:discharge_summary` and `report:death_summary` `cosign: true` | which records can be signed, and whether co-signing is expected |
 
 For files, `attestations` reuses the stored hash while the object's ETag and size are unchanged (a HEAD request); challenge and sign always read and hash the whole file, and sign does so before taking the row lock.
 

@@ -3,8 +3,12 @@
 Signing is two calls. `challenge/` binds a single-use nonce to (user, record, content hash,
 role). The browser then re-authenticates the user at the IdP with that nonce and posts the
 resulting id_token to `sign/`, which trusts only what the IdP signed.
+
+Adding an addendum and voiding a signature work the same way, each with its own challenge
+`purpose`: a challenge is redeemed only by the endpoint of its purpose.
 """
 
+import hashlib
 import logging
 import secrets
 import time
@@ -31,11 +35,13 @@ from vg_care_sso.settings import plugin_settings as sso_settings
 from vg_care_sso.utils.oidc import SSOConfigError, Verifier
 
 from care.facility.models.facility import Facility
+from care.security.authorization import AuthorizationController
 from care.utils.shortcuts import get_object_or_404
 from vg_care_sign.content import (
     check_access,
+    check_addendum,
     check_read,
-    check_write,
+    check_void,
     content_sha256,
     load_target,
     may,
@@ -76,6 +82,53 @@ def _challenge_key(challenge_id) -> str:
     return f"vg_care_sign:challenge:{challenge_id}"
 
 
+def _issue_challenge(user, purpose: str, data: dict) -> Response:
+    """Store a single-use challenge for `purpose` and return its nonce for the step-up login."""
+    challenge_id, nonce = uuid4(), secrets.token_urlsafe(32)
+    cache.set(
+        _challenge_key(challenge_id),
+        {
+            **data,
+            "purpose": purpose,
+            "user_id": user.id,
+            "nonce": nonce,
+            "issued_at": time.time(),
+        },
+        timeout=CHALLENGE_TTL,
+    )
+    return Response(
+        {
+            "challenge_id": str(challenge_id),
+            "nonce": nonce,
+            "content_sha256": data.get("content_sha256", ""),
+            "acr_values": plugin_settings.VG_SIGN_REQUIRED_ACR,
+            "expires_at": now() + timedelta(seconds=CHALLENGE_TTL),
+        }
+    )
+
+
+class RedeemRequest(BaseModel):
+    challenge_id: UUID
+    id_token: str = Field(min_length=20, max_length=20000)
+
+
+def _redeem(user, purpose: str, challenge_id, id_token: str) -> tuple[dict, dict]:
+    """Use up the challenge (once) and verify the step-up login made for it."""
+    key = _challenge_key(challenge_id)
+    challenge = cache.get(key)
+    # delete() reports whether this call removed it, so two racing posts cannot both win.
+    if not challenge or "issued_at" not in challenge or not cache.delete(key):
+        raise ValidationError("The challenge expired or was already used")
+    if challenge["user_id"] != user.id:
+        raise PermissionDenied("This challenge belongs to another user")
+    if challenge.get("purpose") != purpose:
+        raise ValidationError("This challenge was issued for something else")
+    claims = _verified_claims(
+        user, id_token, challenge["nonce"], challenge["issued_at"]
+    )
+    return challenge, claims
+
+
 class ChallengeRequest(BaseModel):
     resource_type: ResourceType
     resource_id: UUID
@@ -88,20 +141,6 @@ class ChallengeView(APIView):
         target = load_target(body.resource_type, body.resource_id, signing=True)
         check_access(request.user, target, body.role)
         digest = content_sha256(target, storage_fingerprint(target))
-        challenge_id, nonce = uuid4(), secrets.token_urlsafe(32)
-        cache.set(
-            _challenge_key(challenge_id),
-            {
-                "user_id": request.user.id,
-                "resource_type": body.resource_type,
-                "resource_id": str(body.resource_id),
-                "role": body.role,
-                "content_sha256": digest,
-                "nonce": nonce,
-                "issued_at": time.time(),
-            },
-            timeout=CHALLENGE_TTL,
-        )
         logger.info(
             "sign challenge user=%s %s=%s role=%s",
             request.user.external_id,
@@ -109,20 +148,19 @@ class ChallengeView(APIView):
             body.resource_id,
             body.role,
         )
-        return Response(
+        return _issue_challenge(
+            request.user,
+            "sign",
             {
-                "challenge_id": str(challenge_id),
-                "nonce": nonce,
+                "resource_type": body.resource_type,
+                "resource_id": str(body.resource_id),
+                "role": body.role,
                 "content_sha256": digest,
-                "acr_values": plugin_settings.VG_SIGN_REQUIRED_ACR,
-                "expires_at": now() + timedelta(seconds=CHALLENGE_TTL),
-            }
+            },
         )
 
 
-class SignRequest(BaseModel):
-    challenge_id: UUID
-    id_token: str = Field(min_length=20, max_length=20000)
+class SignRequest(RedeemRequest):
     comment: str = Field(default="", max_length=1000)
 
 
@@ -164,16 +202,8 @@ def _verified_claims(user, id_token: str, nonce: str, issued_at: float) -> dict:
 class SignView(APIView):
     def post(self, request):
         body = parse(SignRequest, request.data)
-        key = _challenge_key(body.challenge_id)
-        challenge = cache.get(key)
-        # delete() reports whether this call removed it, so two racing posts cannot both win.
-        if not challenge or "issued_at" not in challenge or not cache.delete(key):
-            raise ValidationError("The challenge expired or was already used")
-        if challenge["user_id"] != request.user.id:
-            raise PermissionDenied("This challenge belongs to another user")
-
-        claims = _verified_claims(
-            request.user, body.id_token, challenge["nonce"], challenge["issued_at"]
+        challenge, claims = _redeem(
+            request.user, "sign", body.challenge_id, body.id_token
         )
         role = challenge["role"]
         # Read and hash the stored file first, without holding any lock; only the cheap
@@ -252,7 +282,9 @@ class SignView(APIView):
                 raise Conflict("The record changed after the author signed it")
 
 
-def attestation_data(a: Attestation, current_sha256: str | None) -> dict:
+def attestation_data(
+    a: Attestation, current_sha256: str | None, can_void: bool = False
+) -> dict:
     return {
         "id": str(a.external_id),
         "role": a.role,
@@ -264,6 +296,9 @@ def attestation_data(a: Attestation, current_sha256: str | None) -> dict:
         "status": a.status,
         "comment": a.comment,
         "valid": a.status == "signed" and a.content_sha256 == current_sha256,
+        "voided_at": a.voided_at,
+        "void_reason": a.void_reason,
+        "can_void": can_void,
     }
 
 
@@ -297,6 +332,7 @@ class AttestationListView(APIView):
             None,
         )
         author_is_me = bool(author and author.signer_id == request.user.id)
+        is_consultant = may_void_any(request.user, target)
         return Response(
             {
                 "locked": is_locked(target.resource_type, target.obj.external_id),
@@ -306,18 +342,33 @@ class AttestationListView(APIView):
                 "can_cosign": not author_is_me
                 and may(request.user, target, Attestation.COSIGNER),
                 "author_is_me": author_is_me,
-                "can_addendum": _can_write(request.user, target),
-                "results": [attestation_data(a, digest) for a in rows],
+                "can_addendum": _may(check_addendum, request.user, target),
+                "results": [
+                    attestation_data(
+                        a,
+                        digest,
+                        a.status == "signed"
+                        and (is_consultant or a.signer_id == request.user.id),
+                    )
+                    for a in rows
+                ],
             }
         )
 
 
-def _can_write(user, target) -> bool:
+def _may(check, *args) -> bool:
     try:
-        check_write(user, target)
+        check(*args)
     except PermissionDenied:
         return False
     return True
+
+
+def may_void_any(user, target) -> bool:
+    """Whether `user` may void any signature on the record (a consultant there)."""
+    return AuthorizationController.call(
+        "can_cosign_clinical_record", user, target.encounter
+    )
 
 
 class PendingCosignView(APIView):
@@ -388,12 +439,38 @@ class PendingCosignView(APIView):
         )
 
 
-class AddendumRequest(ResourceQuery):
+class AddendumChallengeRequest(ResourceQuery):
     text: str = Field(min_length=1, max_length=10000)
 
 
+def _sha256(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+class AddendumChallengeView(APIView):
+    """Start a signed addendum: the text and the record's current hash are bound to the
+    challenge, so what the author re-authenticates for is exactly what gets stored."""
+
+    def post(self, request):
+        body = parse(AddendumChallengeRequest, request.data)
+        target = load_target(body.resource_type, body.resource_id)
+        check_addendum(request.user, target)
+        if not is_locked(target.resource_type, target.obj.external_id):
+            raise Conflict("Only a signed record takes an addendum; edit it instead")
+        return _issue_challenge(
+            request.user,
+            "addendum",
+            {
+                "resource_type": body.resource_type,
+                "resource_id": str(body.resource_id),
+                "text": body.text,
+                "parent_sha256": content_sha256(target, storage_fingerprint(target)),
+            },
+        )
+
+
 class AddendumView(APIView):
-    """Corrections to a locked record. Append-only."""
+    """Signed corrections to a locked record. Append-only."""
 
     @staticmethod
     def _data(a: Addendum) -> dict:
@@ -402,6 +479,7 @@ class AddendumView(APIView):
             "author_display": a.author_display,
             "text": a.text,
             "created_date": a.created_date,
+            "signed": bool(a.idp_sub),
         }
 
     def get(self, request):
@@ -413,21 +491,122 @@ class AddendumView(APIView):
         return Response({"results": [self._data(a) for a in rows]})
 
     def post(self, request):
-        body = parse(AddendumRequest, request.data)
-        target = load_target(body.resource_type, body.resource_id)
-        check_read(request.user, target)
-        check_write(request.user, target)
-        if not is_locked(target.resource_type, target.obj.external_id):
-            raise Conflict("Only a signed record takes an addendum; edit it instead")
-        addendum = Addendum.objects.create(
-            facility=target.encounter.facility,
-            resource_type=target.resource_type,
-            resource_external_id=target.obj.external_id,
-            encounter=target.encounter,
-            patient=target.encounter.patient,
-            author=request.user,
-            author_display=signer_display(request.user),
-            text=body.text,
-            created_by=request.user,
+        body = parse(RedeemRequest, request.data)
+        challenge, claims = _redeem(
+            request.user, "addendum", body.challenge_id, body.id_token
+        )
+        with transaction.atomic():
+            target = load_target(
+                challenge["resource_type"], challenge["resource_id"], lock=True
+            )
+            check_addendum(request.user, target)
+            if not is_locked(target.resource_type, target.obj.external_id):
+                raise Conflict("The record is no longer signed; edit it instead")
+            if (
+                content_sha256(target, storage_fingerprint(target))
+                != challenge["parent_sha256"]
+            ):
+                raise Conflict("The record changed since you started; review it again")
+            addendum = Addendum.objects.create(
+                facility=target.encounter.facility,
+                resource_type=target.resource_type,
+                resource_external_id=target.obj.external_id,
+                encounter=target.encounter,
+                patient=target.encounter.patient,
+                author=request.user,
+                author_display=signer_display(request.user),
+                text=challenge["text"],
+                text_sha256=_sha256(challenge["text"]),
+                parent_sha256=challenge["parent_sha256"],
+                idp_sub=claims["sub"],
+                auth_time=datetime.fromtimestamp(claims["auth_time"], tz=UTC),
+                acr=str(claims.get("acr", ""))[:255],
+                amr=claims.get("amr") or [],
+                created_by=request.user,
+            )
+        logger.info(
+            "addendum=%s user=%s %s=%s",
+            addendum.external_id,
+            request.user.external_id,
+            target.resource_type,
+            target.obj.external_id,
         )
         return Response(self._data(addendum), status=201)
+
+
+class VoidChallengeRequest(BaseModel):
+    attestation: UUID
+    reason: str = Field(min_length=3, max_length=1000)
+
+
+def _void_target(user, attestation_id, lock=False):
+    qs = Attestation.objects.select_related("signer")
+    if lock:
+        qs = qs.select_for_update(of=("self",))
+    attestation = get_object_or_404(qs, external_id=attestation_id)
+    if attestation.status != "signed":
+        raise Conflict("This signature is already void")
+    target = load_target(attestation.resource_type, attestation.resource_external_id)
+    check_void(user, attestation, target)
+    return attestation, target
+
+
+class VoidChallengeView(APIView):
+    """Start voiding a signature made in error (signer or consultant, reason required)."""
+
+    def post(self, request):
+        body = parse(VoidChallengeRequest, request.data)
+        _void_target(request.user, body.attestation)
+        return _issue_challenge(
+            request.user,
+            "void",
+            {"attestation": str(body.attestation), "reason": body.reason.strip()},
+        )
+
+
+class VoidView(APIView):
+    """Void the signature: it stays on record as superseded, with who, when and why.
+    Voiding the author's signature also voids the co-signature and unlocks the record."""
+
+    def post(self, request):
+        body = parse(RedeemRequest, request.data)
+        challenge, _ = _redeem(request.user, "void", body.challenge_id, body.id_token)
+        reason = challenge["reason"]
+        with transaction.atomic():
+            attestation, target = _void_target(
+                request.user, challenge["attestation"], lock=True
+            )
+            voided = [attestation]
+            if attestation.role == Attestation.AUTHOR:
+                voided += list(
+                    Attestation.objects.select_for_update().filter(
+                        resource_type=attestation.resource_type,
+                        resource_external_id=attestation.resource_external_id,
+                        role=Attestation.COSIGNER,
+                        status="signed",
+                    )
+                )
+            at = now()
+            for a in voided:
+                a.status = "superseded"
+                a.voided_by = request.user
+                a.voided_at = at
+                a.void_reason = (
+                    reason if a is attestation else f"Author signature voided: {reason}"
+                )
+                a.save(
+                    update_fields=[
+                        "status",
+                        "voided_by",
+                        "voided_at",
+                        "void_reason",
+                        "modified_date",
+                    ]
+                )
+        logger.info(
+            "voided attestation=%s by user=%s (%d rows)",
+            attestation.external_id,
+            request.user.external_id,
+            len(voided),
+        )
+        return Response(attestation_data(attestation, None), status=200)

@@ -22,4 +22,15 @@ urlpatterns = [
         name="vg_care_sign-pending-cosign",
     ),
     path("addenda/", views.AddendumView.as_view(), name="vg_care_sign-addenda"),
+    path(
+        "addenda/challenge/",
+        views.AddendumChallengeView.as_view(),
+        name="vg_care_sign-addendum-challenge",
+    ),
+    path(
+        "void/challenge/",
+        views.VoidChallengeView.as_view(),
+        name="vg_care_sign-void-challenge",
+    ),
+    path("void/", views.VoidView.as_view(), name="vg_care_sign-void"),
 ]

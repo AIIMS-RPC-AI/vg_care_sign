@@ -26,6 +26,7 @@ DEFAULTS = {
     "VG_SIGN_POLICY": {
         "questionnaire:inst-mlc-registration": {"cosign": False},
         "report:discharge_summary": {"cosign": True},
+        "report:death_summary": {"cosign": True},
     },
 }
 

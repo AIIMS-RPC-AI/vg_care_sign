@@ -44,6 +44,13 @@ class Attestation(EMRBaseModel):
         default="signed",
     )
     comment = models.TextField(blank=True, default="")
+    # Set when a signature made in error is voided (status -> superseded). The voider
+    # re-authenticated with the authenticator code; the reason is mandatory.
+    voided_by = models.ForeignKey(
+        "users.User", on_delete=models.PROTECT, null=True, blank=True, related_name="+"
+    )
+    voided_at = models.DateTimeField(null=True, blank=True)
+    void_reason = models.TextField(blank=True, default="")
 
     class Meta:
         indexes = [
@@ -61,7 +68,12 @@ class Attestation(EMRBaseModel):
 
 
 class Addendum(EMRBaseModel):
-    """A correction or note added to a locked record. Append-only: no edit endpoint."""
+    """A correction or note added to a locked record. Append-only: no edit endpoint.
+
+    Signed like a record: the author re-authenticates with the authenticator code, and the
+    text and the parent's content hash are bound to that login. Rows from before signing was
+    required have an empty `idp_sub`.
+    """
 
     facility = models.ForeignKey("facility.Facility", on_delete=models.PROTECT)
     resource_type = models.CharField(max_length=32, choices=RESOURCE_TYPE_CHOICES)
@@ -71,6 +83,12 @@ class Addendum(EMRBaseModel):
     author = models.ForeignKey("users.User", on_delete=models.PROTECT)
     author_display = models.CharField(max_length=500)
     text = models.TextField()
+    text_sha256 = models.CharField(max_length=64, blank=True, default="")
+    parent_sha256 = models.CharField(max_length=64, blank=True, default="")
+    idp_sub = models.CharField(max_length=255, blank=True, default="")
+    auth_time = models.DateTimeField(null=True, blank=True)
+    acr = models.CharField(max_length=255, blank=True, default="")
+    amr = models.JSONField(default=list, blank=True)
 
     class Meta:
         indexes = [models.Index(fields=["resource_type", "resource_external_id"])]

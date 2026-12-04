@@ -362,23 +362,163 @@ class SignTests(CareAPITestBase):
         ).json()
         self.assertFalse(listed["results"][0]["valid"])
 
-    def test_addendum_only_on_locked_record(self):
-        url = "/api/vg_care_sign/addenda/"
-        body = {
-            "resource_type": "questionnaire_response",
-            "resource_id": str(self.qr.external_id),
-            "text": "Correction: wound was left side",
-        }
-        self.client.force_authenticate(self.author)
-        self.assertEqual(self.client.post(url, body, format="json").status_code, 409)
+    def addendum(self, user, text="Correction: wound was left side", **over):
+        """Challenge + step-up + post, as the sign pop-up does for an addendum."""
+        self.client.force_authenticate(user)
+        res = self.client.post(
+            "/api/vg_care_sign/addenda/challenge/",
+            {
+                "resource_type": "questionnaire_response",
+                "resource_id": str(self.qr.external_id),
+                "text": text,
+            },
+            format="json",
+        )
+        if res.status_code != 200:
+            return res
+        ch = res.json()
+        return self.client.post(
+            "/api/vg_care_sign/addenda/",
+            {
+                "challenge_id": ch["challenge_id"],
+                "id_token": self.id_token(user, ch["nonce"], **over),
+            },
+            format="json",
+        )
+
+    def test_addendum_is_signed_and_only_on_locked_record(self):
+        self.assertEqual(self.addendum(self.author).status_code, 409)
         self.author_signs()
-        self.client.force_authenticate(self.author)
-        self.assertEqual(self.client.post(url, body, format="json").status_code, 201)
+        res = self.addendum(self.author)
+        self.assertEqual(res.status_code, 201, res.content)
+        self.assertTrue(res.json()["signed"])
+        row = Addendum.objects.get()
+        self.assertEqual(row.text, "Correction: wound was left side")
+        self.assertEqual(row.idp_sub, "sub-author")
+        self.assertEqual(row.acr, "signing")
+        self.assertEqual(row.parent_sha256, Attestation.objects.get().content_sha256)
         listed = self.client.get(
-            url, {k: body[k] for k in ("resource_type", "resource_id")}
+            "/api/vg_care_sign/addenda/",
+            {
+                "resource_type": "questionnaire_response",
+                "resource_id": self.qr.external_id,
+            },
         ).json()
         self.assertEqual(len(listed["results"]), 1)
-        self.assertEqual(Addendum.objects.count(), 1)
+
+    def test_addendum_without_step_up_is_refused(self):
+        self.author_signs()
+        self.client.force_authenticate(self.author)
+        plain = self.client.post(
+            "/api/vg_care_sign/addenda/",
+            {
+                "resource_type": "questionnaire_response",
+                "resource_id": str(self.qr.external_id),
+                "text": "Unsigned correction",
+            },
+            format="json",
+        )
+        self.assertEqual(plain.status_code, 400)
+        self.assertEqual(self.addendum(self.author, acr="password").status_code, 403)
+        self.assertFalse(Addendum.objects.exists())
+
+    def test_addendum_after_discharge(self):
+        self.author_signs()
+        self.encounter.status = "completed"
+        self.encounter.save(update_fields=["status"])
+        listed = self.client.get(
+            "/api/vg_care_sign/attestations/",
+            {
+                "resource_type": "questionnaire_response",
+                "resource_id": self.qr.external_id,
+            },
+        ).json()
+        self.assertTrue(listed["can_addendum"])
+        self.assertEqual(self.addendum(self.author).status_code, 201)
+
+    def test_challenge_only_redeems_for_its_purpose(self):
+        self.author_signs()
+        self.client.force_authenticate(self.author)
+        ch = self.client.post(
+            "/api/vg_care_sign/addenda/challenge/",
+            {
+                "resource_type": "questionnaire_response",
+                "resource_id": str(self.qr.external_id),
+                "text": "x",
+            },
+            format="json",
+        ).json()
+        self.assertEqual(self.sign(self.author, ch).status_code, 400)
+        sign_ch = self.challenge(self.consultant, role="cosigner").json()
+        self.client.force_authenticate(self.consultant)
+        res = self.client.post(
+            "/api/vg_care_sign/void/",
+            {
+                "challenge_id": sign_ch["challenge_id"],
+                "id_token": self.id_token(self.consultant, sign_ch["nonce"]),
+            },
+            format="json",
+        )
+        self.assertEqual(res.status_code, 400)
+
+    def void(self, user, attestation, reason="Signed the wrong patient's note", **over):
+        self.client.force_authenticate(user)
+        res = self.client.post(
+            "/api/vg_care_sign/void/challenge/",
+            {"attestation": str(attestation.external_id), "reason": reason},
+            format="json",
+        )
+        if res.status_code != 200:
+            return res
+        ch = res.json()
+        return self.client.post(
+            "/api/vg_care_sign/void/",
+            {
+                "challenge_id": ch["challenge_id"],
+                "id_token": self.id_token(user, ch["nonce"], **over),
+            },
+            format="json",
+        )
+
+    def test_signer_voids_author_signature_which_unlocks_and_voids_cosign(self):
+        self.author_signs()
+        ch = self.challenge(self.consultant, role="cosigner").json()
+        self.assertEqual(self.sign(self.consultant, ch).status_code, 201)
+        author_sig = Attestation.objects.get(role="author")
+        res = self.void(self.author, author_sig)
+        self.assertEqual(res.status_code, 200, res.content)
+        self.assertFalse(Attestation.objects.filter(status="signed").exists())
+        author_sig.refresh_from_db()
+        self.assertEqual(author_sig.voided_by, self.author)
+        self.assertEqual(author_sig.void_reason, "Signed the wrong patient's note")
+        cosig = Attestation.objects.get(role="cosigner")
+        self.assertTrue(cosig.void_reason.startswith("Author signature voided"))
+        # Unlocked: the author corrects the note and signs it again.
+        self.qr.responses = [{"question_id": "q1", "values": [{"value": "corrected"}]}]
+        self.qr.save()
+        self.author_signs()
+        self.assertEqual(Attestation.objects.filter(status="signed").count(), 1)
+
+    def test_consultant_may_void_others_may_not(self):
+        self.author_signs()
+        sig = Attestation.objects.get()
+        other = self.make_user("other", CLINICAL + REPORT)
+        self.assertEqual(self.void(other, sig).status_code, 403)
+        self.assertEqual(self.void(self.author, sig, reason="x").status_code, 400)
+        self.assertEqual(
+            self.void(self.consultant, sig, acr="password").status_code, 403
+        )
+        self.assertEqual(self.void(self.consultant, sig).status_code, 200)
+        self.assertEqual(self.void(self.consultant, sig).status_code, 409)
+
+    def test_death_summary_is_a_signable_report_type(self):
+        from care.emr.reports.report_type_registry import ReportTypeRegistry
+        from vg_care_sign.settings import DEFAULTS
+
+        self.assertIn("death_summary", ReportTypeRegistry._registry)  # noqa: SLF001
+        self.assertEqual(
+            DEFAULTS["VG_SIGN_POLICY"]["report:death_summary"], {"cosign": True}
+        )
 
     def test_pending_cosign_queue(self):
         template = baker.make(Template)

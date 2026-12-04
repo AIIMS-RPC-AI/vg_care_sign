@@ -9,4 +9,4 @@ class VgCareSignConfig(AppConfig):
 
     def ready(self):
         # Registering permissions must happen before sync_permissions_roles runs.
-        from vg_care_sign import locks, permissions  # noqa: F401
+        from vg_care_sign import locks, permissions, reports  # noqa: F401

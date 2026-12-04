@@ -128,6 +128,30 @@ def check_write(user, target: Target) -> None:
         raise PermissionDenied("You cannot sign this record")
 
 
+def check_addendum(user, target: Target) -> None:
+    """403 unless `user` may read the record and add a clinical addendum to its encounter,
+    also after discharge (a correction must stay possible once the patient has left)."""
+    check_read(user, target)
+    if not AuthorizationController.call(
+        "can_add_clinical_addendum", user, target.encounter
+    ):
+        raise PermissionDenied("You cannot add an addendum to this record")
+
+
+def check_void(user, attestation: Attestation, target: Target) -> None:
+    """403 unless `user` may void this signature: its signer, or anyone who may co-sign in
+    the record's department (the supervising consultant). Owner's decision, 4 Dec 2026."""
+    check_read(user, target)
+    if attestation.signer_id == user.id:
+        return
+    if not AuthorizationController.call(
+        "can_cosign_clinical_record", user, target.encounter
+    ):
+        raise PermissionDenied(
+            "Only the signer or a consultant can void this signature"
+        )
+
+
 def check_access(user, target: Target, role: str) -> None:
     """Read access to the record, write access to its encounter, and by role:
     author: the record's creator (policy `author_must_be_creator`, default true), so nobody
